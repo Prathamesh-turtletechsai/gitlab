@@ -7015,18 +7015,56 @@ async function startStreamableHTTPServer(): Promise<void> {
   const parseAuthHeaders = (req: Request): AuthData | null => {
     const authHeader = (req.headers["authorization"] as string | undefined) || "";
     const privateToken = (req.headers["private-token"] as string | undefined) || "";
+    const xAuthDataHeader = (req.headers["x-auth-data"] as string | undefined)?.trim();
     const dynamicApiUrl = (req.headers["x-gitlab-api-url"] as string | undefined)?.trim();
 
-    let apiUrl = GITLAB_API_URL; // Default API URL
+    const normalizeIncomingGitLabUrl = (raw: string): string | null => {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      try {
+        new URL(withScheme);
+        return normalizeGitLabApiUrl(withScheme);
+      } catch {
+        return null;
+      }
+    };
 
-    // Only process dynamic URL if the feature is enabled
+    let apiUrl = GITLAB_API_URL;
+
+    // 1) Klavis-style x-auth-data support
+    if (xAuthDataHeader) {
+      try {
+        const decoded = Buffer.from(xAuthDataHeader, "base64").toString("utf8");
+        const parsed = JSON.parse(decoded) as {
+          access_token?: string;
+          gitlab_url?: string;
+          gitlab_api_url?: string;
+        };
+
+        const token = (parsed.access_token || "").trim();
+        if (!token || !validateToken(token)) return null;
+
+        const authDataUrl = parsed.gitlab_api_url || parsed.gitlab_url;
+        if (authDataUrl) {
+          const normalized = normalizeIncomingGitLabUrl(authDataUrl);
+          if (!normalized) return null;
+          apiUrl = normalized;
+        }
+
+        return { header: "Authorization", token, lastUsed: Date.now(), apiUrl };
+      } catch {
+        return null;
+      }
+    }
+
+    // 2) Existing dynamic API URL header flow
     if (ENABLE_DYNAMIC_API_URL && dynamicApiUrl) {
       try {
-        new URL(dynamicApiUrl); // Ensure it's a valid URL format
+        new URL(dynamicApiUrl);
         apiUrl = normalizeGitLabApiUrl(dynamicApiUrl);
       } catch {
-        logger.warn(`Invalid X-GitLab-API-URL provided: ${dynamicApiUrl}. Auth will fail.`);
-        return null; // Reject if URL is malformed
+        return null;
       }
     }
 
@@ -7038,9 +7076,6 @@ async function startStreamableHTTPServer(): Promise<void> {
       token = privateToken.trim();
       header = "Private-Token";
     } else if (authHeader) {
-      // Use \S+ instead of .+ to prevent ReDoS attacks
-      // \S+ only matches non-whitespace, so trim() is technically unnecessary,
-      // but we keep it for defensive coding and backward compatibility
       const match = /^Bearer\s+(\S+)$/i.exec(authHeader);
       if (match) {
         token = match[1].trim();
@@ -7101,7 +7136,7 @@ async function startStreamableHTTPServer(): Promise<void> {
   app.use(express.json());
 
   // Streamable HTTP endpoint - handles both session creation and message handling
-  app.post("/mcp", async (req: Request, res: Response) => {
+  app.post(["/mcp", "/mcp/"], async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string;
 
     // Track request
@@ -7242,7 +7277,7 @@ async function startStreamableHTTPServer(): Promise<void> {
   });
 
   // Reject unsupported methods on /mcp
-  app.get("/mcp", (_req: Request, res: Response) => {
+  app.get(["/mcp", "/mcp/"], (_req: Request, res: Response) => {
     res.setHeader("Allow", "POST, DELETE");
     res.status(405).json({
       error: "Method Not Allowed",
@@ -7280,7 +7315,7 @@ async function startStreamableHTTPServer(): Promise<void> {
   });
 
   // to delete a mcp server session explicitly
-  app.delete("/mcp", async (req: Request, res: Response) => {
+  app.delete(["/mcp", "/mcp/"], async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string;
 
     if (!sessionId) {
