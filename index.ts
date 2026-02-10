@@ -7137,7 +7137,13 @@ async function startStreamableHTTPServer(): Promise<void> {
 
   // Streamable HTTP endpoint - handles both session creation and message handling
   app.post(["/mcp", "/mcp/"], async (req: Request, res: Response) => {
-    const sessionId = req.headers["mcp-session-id"] as string;
+    const sessionHeader = req.headers["mcp-session-id"];
+    const sessionId =
+      typeof sessionHeader === "string"
+        ? sessionHeader.trim() || undefined
+        : Array.isArray(sessionHeader)
+          ? sessionHeader[0]?.trim() || undefined
+          : undefined;
 
     // Track request
     metrics.requestsProcessed++;
@@ -7208,20 +7214,23 @@ async function startStreamableHTTPServer(): Promise<void> {
         } else {
           // Create new transport for new session
           transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: () => randomUUID(),
+            // Prefer client-provided session ID to keep session identity consistent
+            // across initialize and subsequent requests.
+            sessionIdGenerator: () => sessionId ?? randomUUID(),
             onsessioninitialized: (newSessionId: string) => {
-              streamableTransports[newSessionId] = transport;
+              const effectiveSessionId = sessionId || newSessionId;
+              streamableTransports[effectiveSessionId] = transport;
               metrics.totalSessions++;
               metrics.activeSessions++;
-              logger.warn(`Streamable HTTP session initialized: ${newSessionId}`);
+              logger.warn(`Streamable HTTP session initialized: ${effectiveSessionId}`);
 
               // Store auth for newly created session in remote mode
-              if (REMOTE_AUTHORIZATION && !authBySession[newSessionId]) {
+              if (REMOTE_AUTHORIZATION && !authBySession[effectiveSessionId]) {
                 const authData = parseAuthHeaders(req);
                 if (authData) {
-                  authBySession[newSessionId] = authData;
-                  logger.info(`Session ${newSessionId}: stored ${authData.header} header`);
-                  setAuthTimeout(newSessionId);
+                  authBySession[effectiveSessionId] = authData;
+                  logger.info(`Session ${effectiveSessionId}: stored ${authData.header} header`);
+                  setAuthTimeout(effectiveSessionId);
                 }
               }
             },
